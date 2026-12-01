@@ -120,30 +120,40 @@ void runAllAsync(Strategy &strat, const Requests<ResponseType> &requests, Finish
 
     auto requestsN = std::make_shared<uint64_t>(requests.size());
     auto responses = std::make_shared<ResponsesMap>();
-    auto mtx = std::make_shared<std::recursive_mutex>();
+    auto mtx = std::make_shared<std::mutex>();
+
+    // Create every slot before the first request is dispatched: a response may arrive on another
+    // thread at once, and inserting into the map while it is written there loses responses.
+    for (RequestId id = 1; id <= requests.size(); ++id) {
+        (*responses)[id];
+    }
 
     auto onResult = [requestsN, responses, finishCb, mtx](RequestId requestId, const ResponseType &response) {
-        auto itr = responses->find(requestId);
-        if (itr != responses->end()) {
-            itr->second = response;
-        }
-
-        std::lock_guard<std::recursive_mutex> lock(*mtx);
-        --*requestsN;
-        if (*requestsN == 0) {
-            std::vector<ResponseType> result;
-            for (const auto &res : *responses.get()) {
-                result.emplace_back(res.second);
+        std::vector<ResponseType> result;
+        {
+            std::lock_guard<std::mutex> lock(*mtx);
+            auto itr = responses->find(requestId);
+            if (itr != responses->end()) {
+                itr->second = response;
             }
 
-            finishCb(result);
+            if (--*requestsN != 0) {
+                return;
+            }
+
+            result.reserve(responses->size());
+            for (const auto &res : *responses) {
+                result.emplace_back(res.second);
+            }
         }
+
+        // Outside the lock: finishCb may start new work that reports back here.
+        finishCb(std::move(result));
     };
 
     RequestId requestId = 0;
     for (const auto &req : requests) {
         ++requestId;
-        (*responses)[requestId];
         strat.asyncCall(
             [=]() { req->fn([requestId, onResult](const ResponseType &response) { onResult(requestId, response); }); });
     }
