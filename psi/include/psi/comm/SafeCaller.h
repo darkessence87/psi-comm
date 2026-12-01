@@ -36,9 +36,11 @@ public:
      */
     struct Guard {
         Guard(size_t callerAddress)
-            : m_callerAddress("0x" + tools::to_hex_string(callerAddress))
+            : m_address(callerAddress)
+            , m_callerAddress(formatAddress(callerAddress))
         {
         }
+        const size_t m_address;
         const std::string m_callerAddress;
     };
 
@@ -87,29 +89,42 @@ public:
     template <typename Func>
     auto invoke(Func &&fn, VoidFunc &&fallback = nullptr, const std::string &cbName = "[Unspecified]") const
     {
-        std::weak_ptr<Guard> weakPtr = m_caller;
-        return [weakPtr, addr = address(), fn, fallback, cbName](auto &&...args) {
-            if (weakPtr.expired() || !weakPtr.lock()) {
-                if (fallback) {
-                    fallback();
+        // Captures the address as a number and formats it only for the rare "expired" message
+        // (a formatted address string was a heap allocation on every invoke()).
+        const size_t addr = m_caller ? m_caller->m_address : 0;
+        return [guard = std::weak_ptr<Guard>(m_caller),
+                addr,
+                callback = std::forward<Func>(fn),
+                onExpired = std::move(fallback),
+                name = cbName](auto &&...args) {
+            if (guard.expired()) {
+                if (onExpired) {
+                    onExpired();
                 } else {
-                    LOG_ERROR_STATIC("caller: " << addr << " " << cbName << " expired");
+                    LOG_ERROR_STATIC("caller: " << (addr ? formatAddress(addr) : std::string("[removed]")) << " "
+                                                << name << " expired");
                 }
                 return;
             }
 
-            fn(std::forward<decltype(args)>(args)...);
+            callback(std::forward<decltype(args)>(args)...);
         };
     }
 
     /**
      * @brief Returns caller's address.
-     * 
+     *
      * @return const std::string caller address
      */
     const std::string address() const
     {
         return m_caller ? m_caller->m_callerAddress : "[removed]";
+    }
+
+private:
+    static std::string formatAddress(size_t address)
+    {
+        return "0x" + tools::to_hex_string(address);
     }
 
 private:

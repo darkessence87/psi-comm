@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <list>
+#include <vector>
 
 #include "psi/comm/IEvent.h"
 
@@ -71,14 +74,38 @@ public:
      * @brief Notifies all listeners.
      * It is safe to remove listener in a reaction.
      * 
-     * @param args 
+     * @param args values passed to every listener (each listener gets them unchanged)
      */
     void notify(auto&&... args) const
     {
-        auto copy = *m_listeners.get();
-        for (auto itr = copy.begin(); itr != copy.end(); ++itr) {
-            if (auto ptr = itr->lock()) {
-                ptr->m_function(std::forward<decltype(args)>(args)...);
+        // Listeners may subscribe or unsubscribe from inside a reaction, so iterate a snapshot.
+        // The snapshot lives on the stack for up to INLINE_LISTENERS listeners: copying the
+        // std::list itself cost one heap node per listener on every notification.
+        const auto &listeners = *m_listeners;
+        const size_t count = listeners.size();
+        if (count == 0) {
+            return;
+        }
+
+        std::array<WeakSubscription, INLINE_LISTENERS> inlineSnapshot;
+        std::vector<WeakSubscription> heapSnapshot;
+        WeakSubscription *snapshot = inlineSnapshot.data();
+        if (count > INLINE_LISTENERS) {
+            heapSnapshot.assign(listeners.begin(), listeners.end());
+            snapshot = heapSnapshot.data();
+        } else {
+            std::copy(listeners.begin(), listeners.end(), inlineSnapshot.begin());
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+            auto ptr = snapshot[i].lock(); // i < count == size of the snapshot in use
+#pragma clang diagnostic pop
+            if (ptr) {
+                // Passed as lvalues, never forwarded: an rvalue argument moved into the first
+                // listener would reach the next ones moved-from.
+                ptr->m_function(args...);
             }
         }
     }
@@ -112,6 +139,9 @@ public:
     }
 
 protected:
+    /// @brief Listeners snapshotted on the stack by notify(); more spill to the heap.
+    static constexpr size_t INLINE_LISTENERS = 8;
+
     std::shared_ptr<ListenersList> m_listeners;
 };
 

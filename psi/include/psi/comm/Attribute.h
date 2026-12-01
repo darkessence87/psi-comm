@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 
 #include "psi/comm/Event.h"
 #include "psi/comm/IAttribute.h"
@@ -65,14 +66,13 @@ public:
      */
     void setValue(T &&value)
     {
-        const bool needNotification = m_value != value;
-        const auto oldValue = m_value;
-
-        m_value = value;
-
-        if (needNotification) {
-            m_event->notify(oldValue, m_value);
+        if (!(m_value != value)) {
+            m_value = std::move(value); // equal: no notification, so no copy of the old value
+            return;
         }
+
+        T oldValue = std::exchange(m_value, std::move(value));
+        m_event->notify(oldValue, m_value);
     }
 
     /**
