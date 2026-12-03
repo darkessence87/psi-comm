@@ -72,7 +72,10 @@ void CbStrategy<CbStrategyType::PartlySuppressedSync, TypeList<CbArgs...>>::proc
     logInfo("process request");
 
     auto request = m_queue.front().first;
-    request([this](CbArgs... values) {
+    request([this, guard = lifetimeGuard()](CbArgs... values) {
+        if (guard.expired()) {
+            return;
+        }
         if (m_isClosing) {
             return;
         }

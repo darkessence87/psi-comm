@@ -59,7 +59,10 @@ void CbStrategy<CbStrategyType::SuppressedSync, TypeList<CbArgs...>>::processReq
     logInfo("process request");
 
     m_queue.emplace(QueuedRequest {request, response});
-    request([this](CbArgs... values) {
+    request([this, guard = lifetimeGuard()](CbArgs... values) {
+        if (guard.expired()) {
+            return;
+        }
         while (!m_isClosing && !m_queue.empty()) {
             logInfo("process response");
 

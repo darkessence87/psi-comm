@@ -131,7 +131,10 @@ void EvStrategy<EvStrategyType::FullySync, TypeList<EvArgs...>, TypeList<CbArgs.
     logInfo("process request");
 
     auto request = std::get<0>(m_requestQueue.front());
-    request([this](CbArgs... values) -> bool {
+    request([this, guard = lifetimeGuard()](CbArgs... values) -> bool {
+        if (guard.expired()) {
+            return false;
+        }
         if (m_isClosing || m_requestQueue.empty()) {
             return false;
         }

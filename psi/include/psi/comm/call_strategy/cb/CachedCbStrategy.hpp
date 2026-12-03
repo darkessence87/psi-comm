@@ -65,7 +65,12 @@ void CbStrategy<CbStrategyType::CachedAsync, TypeList<CbArgs...>, InputComparabl
         value.callbacks.emplace_back(response);
         m_cacheMap[key] = value;
 
-        m_processor->processRequest(std::move(request), [this, key](CbArgs... result) { onResponse(key, result...); });
+        m_processor->processRequest(std::move(request), [this, key, guard = lifetimeGuard()](CbArgs... result) {
+            if (guard.expired()) {
+                return;
+            }
+            onResponse(key, result...);
+        });
 
         return;
     }

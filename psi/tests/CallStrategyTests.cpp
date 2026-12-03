@@ -2,6 +2,8 @@
 
 #include <array>
 #include <functional>
+#include <iostream>
+#include <sstream>
 
 #include "psi/comm/call_strategy/Comparable.h"
 #include "psi/comm/call_strategy/cb/AsyncCbStrategy.hpp"
@@ -714,4 +716,495 @@ TEST(CallStrategyTests, FullySyncEvStrategy_failed_response_with_next_queued)
     cb(); // first validation fails → ev fired, needProcessNext=true → processNext() for req1
     EXPECT_TRUE(evFired);
     EXPECT_EQ(req2calls, 1);
+}
+// ----------------------------------------------------------------------------
+// SuppressedEvStrategy — additional branch coverage
+// ----------------------------------------------------------------------------
+
+TEST(CallStrategyTests, SuppressedEvStrategy_processEvent_not_waiting)
+{
+    // No request was validated → the event is ignored and nothing is called.
+    int fired = 0;
+    SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+    st.processEvent(1);
+
+    // A request whose response has not arrived yet does not make the strategy wait either.
+    st.processRequest([](std::function<bool()>) {}, [] { return true; }, [&](int) { ++fired; });
+    st.processEvent(2);
+    EXPECT_EQ(fired, 0);
+}
+
+TEST(CallStrategyTests, SuppressedEvStrategy_destructor_sends_defaults_to_pending)
+{
+    std::vector<int> got;
+    {
+        SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+        for (int i = 0; i < 3; ++i) {
+            st.processRequest([](std::function<bool()> resp) { resp(); }, [] { return true; }, [&](int v) {
+                got.push_back(v);
+            });
+        }
+        // Waiting for the event; three onEvent callbacks queued.
+    }
+    ASSERT_EQ(got.size(), size_t(3));
+    for (auto v : got) EXPECT_EQ(v, 0);
+}
+
+TEST(CallStrategyTests, SuppressedEvStrategy_calls_from_callbacks_during_destruction_are_ignored)
+{
+    // onEvent callbacks fired by the destructor call back into the strategy: every entry point
+    // must see the closing flag and do nothing.
+    int requestsSent = 0;
+    int fired = 0;
+    std::function<bool()> lateResponse;
+    {
+        SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+        st.processRequest(
+            [&](std::function<bool()> resp) {
+                ++requestsSent;
+                lateResponse = resp;
+            },
+            [] { return true; },
+            [&](int) {
+                ++fired;
+                st.processRequest([&](std::function<bool()>) { ++requestsSent; }, [] { return true; }, [](int) {});
+                st.processEvent(5);
+                st.pauseRequest();
+                st.continueRequest();
+                EXPECT_FALSE(lateResponse());
+            });
+    }
+    EXPECT_EQ(fired, 1);
+    EXPECT_EQ(requestsSent, 1);
+}
+
+TEST(CallStrategyTests, SuppressedEvStrategy_failed_validation_sends_defaults_to_all)
+{
+    std::function<bool()> cb;
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+    st.processRequest(
+        [&](std::function<bool()> resp) {
+            ++reqCalls;
+            cb = resp;
+        },
+        [] { return false; },
+        [&](int v) { got.push_back(v); });
+    for (int i = 0; i < 2; ++i) {
+        st.processRequest([&](std::function<bool()>) { ++reqCalls; }, [] { return true; }, [&](int v) {
+            got.push_back(v);
+        });
+    }
+    EXPECT_EQ(reqCalls, 1);
+
+    EXPECT_FALSE(cb()); // validation fails → every queued onEvent gets default values
+    ASSERT_EQ(got.size(), size_t(3));
+    for (auto v : got) EXPECT_EQ(v, 0);
+
+    // Not waiting any more: a stray event is ignored.
+    st.processEvent(9);
+    EXPECT_EQ(got.size(), size_t(3));
+}
+
+TEST(CallStrategyTests, SuppressedEvStrategy_event_during_pause_is_dropped_and_request_resent)
+{
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+    for (int i = 0; i < 2; ++i) {
+        st.processRequest(
+            [&](std::function<bool()> resp) {
+                ++reqCalls;
+                resp();
+            },
+            [] { return true; },
+            [&](int v) { got.push_back(v); });
+    }
+    EXPECT_EQ(reqCalls, 1); // first validated, the strategy waits for the event
+
+    st.pauseRequest();
+    st.processEvent(7); // arrives while paused: dropped, the requests stay queued
+    EXPECT_TRUE(got.empty());
+
+    st.continueRequest(); // the first request is sent again
+    EXPECT_EQ(reqCalls, 2);
+
+    st.processEvent(8);
+    ASSERT_EQ(got.size(), size_t(2));
+    EXPECT_EQ(got[0], 8);
+    EXPECT_EQ(got[1], 8);
+}
+
+TEST(CallStrategyTests, SuppressedEvStrategy_requests_while_paused_wait_for_continue)
+{
+    int reqCalls = 0;
+    int fired = 0;
+
+    SuppressedEvStrategy<TypeList<int>, TypeList<>> st;
+    st.pauseRequest(); // nothing queued yet
+    st.processRequest(
+        [&](std::function<bool()> resp) {
+            ++reqCalls;
+            resp();
+        },
+        [] { return true; },
+        [&](int) { ++fired; });
+    EXPECT_EQ(reqCalls, 0);
+
+    st.continueRequest();
+    EXPECT_EQ(reqCalls, 1);
+
+    // Already waiting: a second continue does not resend.
+    st.continueRequest();
+    EXPECT_EQ(reqCalls, 1);
+
+    st.processEvent(1);
+    EXPECT_EQ(fired, 1);
+}
+
+// ----------------------------------------------------------------------------
+// SuppressedCbStrategy / PartlySuppressedCbStrategy / FullySyncCbStrategy — interrupt paths
+// ----------------------------------------------------------------------------
+
+TEST(CallStrategyTests, SuppressedCbStrategy_interrupt_sends_defaults_and_ignores_later_calls)
+{
+    std::function<void(int)> inFlight;
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    SuppressedCbStrategy<int> st;
+    for (int i = 0; i < 3; ++i) {
+        st.processRequest(
+            [&](std::function<void(int)> cb) {
+                ++reqCalls;
+                inFlight = cb;
+            },
+            [&](int v) { got.push_back(v); });
+    }
+    EXPECT_EQ(reqCalls, 1);
+
+    st.interrupt();
+    ASSERT_EQ(got.size(), size_t(3));
+    for (auto v : got) EXPECT_EQ(v, 0);
+
+    // Closed: new requests are not sent, the late response reaches nobody.
+    st.processRequest([&](std::function<void(int)>) { ++reqCalls; }, [&](int v) { got.push_back(v); });
+    inFlight(5);
+    EXPECT_EQ(reqCalls, 1);
+    EXPECT_EQ(got.size(), size_t(3));
+}
+
+TEST(CallStrategyTests, SuppressedCbStrategy_destructor_drops_pending)
+{
+    int fired = 0;
+    {
+        SuppressedCbStrategy<int> st;
+        for (int i = 0; i < 3; ++i) {
+            st.processRequest([](std::function<void(int)>) {}, [&](int) { ++fired; });
+        }
+    }
+    EXPECT_EQ(fired, 0); // destructor uses interruptImmediately()
+}
+
+TEST(CallStrategyTests, PartlySuppressedCbStrategy_interrupt_sends_defaults_and_ignores_later_calls)
+{
+    std::function<void(int)> inFlight;
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    PartlySuppressedCbStrategy<int> st;
+    for (int i = 0; i < 3; ++i) {
+        st.processRequest(
+            [&](std::function<void(int)> cb) {
+                ++reqCalls;
+                inFlight = cb;
+            },
+            [&](int v) { got.push_back(v); });
+    }
+    EXPECT_EQ(reqCalls, 1);
+
+    st.interrupt();
+    ASSERT_EQ(got.size(), size_t(3));
+    for (auto v : got) EXPECT_EQ(v, 0);
+
+    st.processRequest([&](std::function<void(int)>) { ++reqCalls; }, [&](int v) { got.push_back(v); });
+    inFlight(5);
+    EXPECT_EQ(reqCalls, 1);
+    EXPECT_EQ(got.size(), size_t(3));
+}
+
+TEST(CallStrategyTests, PartlySuppressedCbStrategy_response_values_reach_suppressed_requests)
+{
+    // On a response: the first and all but the last queued get its values; the last is re-sent.
+    std::vector<std::function<void(int)>> sent;
+    std::vector<int> got;
+
+    PartlySuppressedCbStrategy<int> st;
+    for (int i = 0; i < 4; ++i) {
+        st.processRequest([&](std::function<void(int)> cb) { sent.push_back(cb); }, [&](int v) { got.push_back(v); });
+    }
+    ASSERT_EQ(sent.size(), size_t(1));
+
+    sent[0](1);
+    ASSERT_EQ(got.size(), size_t(3));
+    for (auto v : got) EXPECT_EQ(v, 1);
+    ASSERT_EQ(sent.size(), size_t(2)); // last one re-sent
+
+    sent[1](2);
+    ASSERT_EQ(got.size(), size_t(4));
+    EXPECT_EQ(got[3], 2);
+}
+
+TEST(CallStrategyTests, PartlySuppressedCbStrategy_destructor_drops_pending)
+{
+    int fired = 0;
+    {
+        PartlySuppressedCbStrategy<int> st;
+        for (int i = 0; i < 3; ++i) {
+            st.processRequest([](std::function<void(int)>) {}, [&](int) { ++fired; });
+        }
+    }
+    EXPECT_EQ(fired, 0);
+}
+
+TEST(CallStrategyTests, FullySyncCbStrategy_calls_after_interrupt_are_ignored)
+{
+    std::function<void(int)> inFlight;
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    FullySyncCbStrategy<int> st;
+    st.processRequest(
+        [&](std::function<void(int)> cb) {
+            ++reqCalls;
+            inFlight = cb;
+        },
+        [&](int v) { got.push_back(v); });
+
+    st.interrupt();
+    ASSERT_EQ(got.size(), size_t(1));
+    EXPECT_EQ(got[0], 0);
+
+    st.processRequest([&](std::function<void(int)>) { ++reqCalls; }, [&](int v) { got.push_back(v); });
+    inFlight(5);
+    EXPECT_EQ(reqCalls, 1);
+    EXPECT_EQ(got.size(), size_t(1));
+}
+
+TEST(CallStrategyTests, FullySyncCbStrategy_duplicate_response_is_ignored)
+{
+    // A request calling its callback twice: the second call finds the queue empty.
+    std::function<void(int)> inFlight;
+    std::vector<int> got;
+
+    FullySyncCbStrategy<int> st;
+    st.processRequest([&](std::function<void(int)> cb) { inFlight = cb; }, [&](int v) { got.push_back(v); });
+    inFlight(1);
+    inFlight(2);
+    ASSERT_EQ(got.size(), size_t(1));
+    EXPECT_EQ(got[0], 1);
+}
+
+// ----------------------------------------------------------------------------
+// CachedCbStrategy — reset() with a request in flight
+// ----------------------------------------------------------------------------
+
+TEST(CallStrategyTests, CachedCbStrategy_reset_drops_in_flight_response)
+{
+    std::function<void(int)> inFlight;
+    int reqCalls = 0;
+    std::vector<int> got;
+
+    CachedCbStrategy<int, int> st;
+    st.processRequest(
+        1,
+        [&](std::function<void(int)> cb) {
+            ++reqCalls;
+            inFlight = cb;
+        },
+        [&](int v) { got.push_back(v); });
+
+    st.reset();
+    inFlight(10); // the cache entry is gone → the stale response is ignored
+    EXPECT_TRUE(got.empty());
+
+    // The same key is requested again after the reset.
+    st.processRequest(1, [&](std::function<void(int)> cb) {
+        ++reqCalls;
+        cb(20);
+    }, [&](int v) { got.push_back(v); });
+    EXPECT_EQ(reqCalls, 2);
+    ASSERT_EQ(got.size(), size_t(1));
+    EXPECT_EQ(got[0], 20);
+}
+
+TEST(CallStrategyTests, CachedEvStrategy_reset_with_response_in_flight)
+{
+    std::function<bool()> inFlight;
+    std::vector<int> got;
+
+    CachedEvStrategy<int, TypeList<int>, TypeList<>> st;
+    st.processRequest(
+        1, [&](std::function<bool()> resp) { inFlight = resp; }, [] { return true; }, [&](int v) { got.push_back(v); });
+
+    st.reset(); // the processor that sent the request is destroyed; its queued onEvent gets defaults
+    ASSERT_EQ(got.size(), size_t(1));
+    EXPECT_EQ(got[0], 0);
+
+    // The response arrives after the reset: it must be ignored, not reach the destroyed processor.
+    EXPECT_FALSE(inFlight());
+    EXPECT_EQ(got.size(), size_t(1));
+}
+
+// ----------------------------------------------------------------------------
+// Late responses after the strategy is destroyed are ignored
+// ----------------------------------------------------------------------------
+
+namespace {
+/// Captures what is written to std::cout (psi-logger writes there too).
+/// ERROR records are written synchronously, so the error under test is in the buffer when the
+/// call returns. Before swapping the buffer, one ERROR record is logged to drain records still
+/// queued in the logger's writer thread (it writes in order), so nothing else writes concurrently.
+class LogCapture
+{
+public:
+    LogCapture()
+    {
+        std::function<void()> late;
+        {
+            FullySyncCbStrategy<> sync;
+            sync.processRequest([&](std::function<void()> cb) { late = cb; }, [] {});
+        }
+        late(); // sync point: logs an error and waits until the queue is written
+        m_old = std::cout.rdbuf(m_buf.rdbuf());
+    }
+
+    ~LogCapture()
+    {
+        restore();
+    }
+
+    std::string take()
+    {
+        restore();
+        return m_buf.str();
+    }
+
+private:
+    void restore()
+    {
+        if (m_old) {
+            std::cout.rdbuf(m_old);
+            m_old = nullptr;
+        }
+    }
+
+    std::ostringstream m_buf;
+    std::streambuf *m_old = nullptr;
+};
+} // namespace
+
+TEST(CallStrategyTests, late_responses_after_destruction_are_ignored)
+{
+    int fired = 0;
+
+    std::function<void(int)> cbSuppressed, cbPartly, cbFully, cbCached;
+    std::function<bool()> evFully, evSuppressed;
+    {
+        SuppressedCbStrategy<int> s1;
+        PartlySuppressedCbStrategy<int> s2;
+        FullySyncCbStrategy<int> s3;
+        CachedCbStrategy<int, int> s4;
+        FullySyncEvStrategy<TypeList<int>, TypeList<>> s5;
+        SuppressedEvStrategy<TypeList<int>, TypeList<>> s6;
+
+        s1.processRequest([&](std::function<void(int)> cb) { cbSuppressed = cb; }, [&](int) { ++fired; });
+        s2.processRequest([&](std::function<void(int)> cb) { cbPartly = cb; }, [&](int) { ++fired; });
+        s3.processRequest([&](std::function<void(int)> cb) { cbFully = cb; }, [&](int) { ++fired; });
+        s4.processRequest(1, [&](std::function<void(int)> cb) { cbCached = cb; }, [&](int) { ++fired; });
+        s5.processRequest([&](std::function<bool()> cb) { evFully = cb; }, [] { return true; }, [&](int) { ++fired; });
+        s6.processRequest([&](std::function<bool()> cb) { evSuppressed = cb; }, [] { return true; }, [&](int) { ++fired; });
+    }
+    const int firedOnDestruction = fired; // the Ev strategies flush their queues with defaults
+    EXPECT_EQ(firedOnDestruction, 2);
+
+    LogCapture capture;
+
+    cbSuppressed(1);
+    cbPartly(1);
+    cbFully(1);
+    cbCached(1);
+    EXPECT_FALSE(evFully());
+    EXPECT_FALSE(evSuppressed());
+    EXPECT_EQ(fired, firedOnDestruction);
+
+    // Every late response is reported, naming the strategy it was meant for.
+    const std::string log = capture.take();
+    size_t reports = 0;
+    for (size_t pos = log.find("response arrived after the strategy was destroyed"); pos != std::string::npos;
+         pos = log.find("response arrived after the strategy was destroyed", pos + 1)) {
+        ++reports;
+    }
+    EXPECT_EQ(reports, size_t(6));
+    EXPECT_TRUE(log.find("[" + asString(CbStrategyType::SuppressedSync) + "]") != std::string::npos);
+    EXPECT_TRUE(log.find("[" + asString(EvStrategyType::FullySync) + "]") != std::string::npos);
+}
+
+TEST(CallStrategyTests, late_response_report_carries_log_prefix)
+{
+    std::function<void(int)> cb;
+    {
+        FullySyncCbStrategy<int> st("MyClient");
+        st.processRequest([&](std::function<void(int)> c) { cb = c; }, [](int) {});
+    }
+    LogCapture capture;
+    cb(1);
+    EXPECT_TRUE(capture.take().find("[MyClient " + asString(CbStrategyType::FullySync) + "]") != std::string::npos);
+}
+
+// ----------------------------------------------------------------------------
+// FullySyncEvStrategy — calls while closing / stray responses
+// ----------------------------------------------------------------------------
+
+TEST(CallStrategyTests, FullySyncEvStrategy_calls_from_callbacks_during_destruction_are_ignored)
+{
+    int requestsSent = 0;
+    int fired = 0;
+    std::function<bool()> lateResponse;
+    {
+        FullySyncEvStrategy<TypeList<int>, TypeList<>> st;
+        st.processRequest(
+            [&](std::function<bool()> resp) {
+                ++requestsSent;
+                lateResponse = resp;
+            },
+            [] { return true; },
+            [&](int) {
+                ++fired;
+                st.processRequest([&](std::function<bool()>) { ++requestsSent; }, [] { return true; }, [](int) {});
+                st.processEvent(5);
+                EXPECT_FALSE(lateResponse());
+            });
+    }
+    EXPECT_EQ(fired, 1);
+    EXPECT_EQ(requestsSent, 1);
+}
+
+TEST(CallStrategyTests, FullySyncEvStrategy_response_after_event_is_ignored)
+{
+    // The request answers twice: the second answer comes when the queue is already empty.
+    std::function<bool()> resp;
+    int fired = 0;
+
+    FullySyncEvStrategy<TypeList<int>, TypeList<>> st;
+    st.processRequest([&](std::function<bool()> cb) { resp = cb; }, [] { return true; }, [&](int) { ++fired; });
+    EXPECT_TRUE(resp());
+    st.processEvent(3);
+    EXPECT_EQ(fired, 1);
+
+    EXPECT_FALSE(resp());
+    EXPECT_EQ(fired, 1);
 }

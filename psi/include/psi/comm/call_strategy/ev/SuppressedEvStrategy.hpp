@@ -114,7 +114,10 @@ void EvStrategy<EvStrategyType::SuppressedSync, TypeList<EvArgs...>, TypeList<Cb
     }
 
     auto request = std::get<0>(m_requestQueue.front());
-    request([this](CbArgs... values) -> bool {
+    request([this, guard = lifetimeGuard()](CbArgs... values) -> bool {
+        if (guard.expired()) {
+            return false;
+        }
         if (m_isClosing) {
             return false;
         }

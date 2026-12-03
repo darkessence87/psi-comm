@@ -154,3 +154,46 @@ TEST(SafeCaller_Tests, TestSharedPointerArrays)
 
     EXPECT_EQ(Client::fooCallbackCalled(), 3);
 }
+
+TEST(SafeCaller_Tests, address_is_hex_of_the_caller)
+{
+    SafeCaller caller(size_t(0xABCD));
+    const auto addr = caller.address();
+    EXPECT_EQ(addr.substr(0, 2), std::string("0x"));
+    EXPECT_TRUE(addr.find("abcd") != std::string::npos || addr.find("ABCD") != std::string::npos);
+}
+
+TEST(SafeCaller_Tests, release_blocks_calls_wrapped_before_and_after)
+{
+    SafeCaller caller(size_t(0x1000));
+
+    int called = 0;
+    int fallbacks = 0;
+    auto before = caller.invoke([&]() { ++called; }, [&]() { ++fallbacks; });
+
+    caller.release();
+    EXPECT_EQ(caller.address(), std::string("[removed]"));
+
+    // Wrapped before release: the guard is gone, so the fallback runs instead.
+    before();
+    EXPECT_EQ(called, 0);
+    EXPECT_EQ(fallbacks, 1);
+
+    // Wrapped after release: no guard at all, no fallback → only the "[removed]" log line.
+    auto after = caller.invoke([&]() { ++called; });
+    after();
+    EXPECT_EQ(called, 0);
+
+    // A second release is a no-op.
+    caller.release();
+    EXPECT_EQ(caller.address(), std::string("[removed]"));
+}
+
+TEST(SafeCaller_Tests, invoke_forwards_arguments)
+{
+    SafeCaller caller(size_t(0x2000));
+    int sum = 0;
+    auto fn = caller.invoke([&](int a, int b) { sum = a + b; });
+    fn(2, 3);
+    EXPECT_EQ(sum, 5);
+}
