@@ -53,12 +53,12 @@ void CbStrategy<CbStrategyType::PartlySuppressedSync, TypeList<CbArgs...>>::proc
     }
 
     if (!m_queue.empty()) {
-        m_queue.emplace(QueuedRequest {request, response});
+        m_queue.emplace(QueuedRequest {std::move(request), std::move(response)});
         logInfo("queued request");
         return;
     }
 
-    m_queue.emplace(QueuedRequest {request, response});
+    m_queue.emplace(QueuedRequest {std::move(request), std::move(response)});
     processNext();
 }
 

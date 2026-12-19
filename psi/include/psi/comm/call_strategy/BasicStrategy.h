@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include "TemplateHelpers.h"
 #include "cb/CbStrategyType.h"
@@ -42,7 +43,9 @@ public:
     }
 
 protected:
-    void logInfo(const std::string &msg)
+    /// @brief Logs when the strategy was given a log prefix. Takes a view: a literal costs nothing
+    /// when logging is off (a std::string parameter allocated for every longer message).
+    void logInfo(std::string_view msg)
     {
         if (!m_logPrefix.empty()) {
             LOG_INFO("[" << m_logPrefix << " " << m_strategyName << "] " << msg);

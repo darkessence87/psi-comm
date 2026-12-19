@@ -53,14 +53,14 @@ void CbStrategy<CbStrategyType::FullySync, TypeList<CbArgs...>>::processRequest(
 
     if (!m_queue.empty()) {
         m_mutex.lock();
-        m_queue.emplace(QueuedRequest {request, response});
+        m_queue.emplace(QueuedRequest {std::move(request), std::move(response)});
         logInfo("queued request");
         m_mutex.unlock();
         return;
     }
 
     m_mutex.lock();
-    m_queue.emplace(QueuedRequest {request, response});
+    m_queue.emplace(QueuedRequest {std::move(request), std::move(response)});
     m_mutex.unlock();
     processNext();
 }

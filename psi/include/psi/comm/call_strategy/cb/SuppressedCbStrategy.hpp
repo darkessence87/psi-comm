@@ -51,14 +51,14 @@ void CbStrategy<CbStrategyType::SuppressedSync, TypeList<CbArgs...>>::processReq
     }
 
     if (!m_queue.empty()) {
-        m_queue.emplace(QueuedRequest {request, response});
+        m_queue.emplace(QueuedRequest {std::move(request), std::move(response)});
         logInfo("queued request");
         return;
     }
 
     logInfo("process request");
 
-    m_queue.emplace(QueuedRequest {request, response});
+    m_queue.emplace(QueuedRequest {request, std::move(response)});
     request([this, guard = lifetimeGuard()](CbArgs... values) {
         if (guard.expired()) {
             return;

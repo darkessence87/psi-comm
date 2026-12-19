@@ -37,11 +37,10 @@ public:
     struct Guard {
         Guard(size_t callerAddress)
             : m_address(callerAddress)
-            , m_callerAddress(formatAddress(callerAddress))
         {
         }
+
         const size_t m_address;
-        const std::string m_callerAddress;
     };
 
     /**
@@ -79,24 +78,48 @@ public:
 
     /**
      * @brief Creates function with guarantee that function will not be executed if caller is destroyed.
-     * 
+     * If the caller is gone when the function is called, an error is logged and nothing else happens.
+     *
+     * The result holds only the guard and @p fn, so a small @p fn usually fits into a
+     * std::function without an allocation.
+     *
      * @tparam Func type of function
      * @param fn function object
-     * @param fallback function to be called if caller does not exist
-     * @param cbName name of function
      * @return auto wrapped function
      */
     template <typename Func>
-    auto invoke(Func &&fn, VoidFunc &&fallback = nullptr, const std::string &cbName = "[Unspecified]") const
+    auto invoke(Func &&fn) const
     {
-        // Captures the address as a number and formats it only for the rare "expired" message
-        // (a formatted address string was a heap allocation on every invoke()).
+        // Captures the address as a number and formats it only for the rare "expired" message.
+        const size_t addr = m_caller ? m_caller->m_address : 0;
+        return [guard = std::weak_ptr<Guard>(m_caller), addr, callback = std::forward<Func>(fn)](auto &&...args) {
+            if (guard.expired()) {
+                LOG_ERROR_STATIC("caller: " << (addr ? formatAddress(addr) : std::string("[removed]"))
+                                            << " [Unspecified] expired");
+                return;
+            }
+            callback(std::forward<decltype(args)>(args)...);
+        };
+    }
+
+    /**
+     * @brief Creates function with guarantee that function will not be executed if caller is destroyed.
+     *
+     * @tparam Func type of function
+     * @param fn function object
+     * @param fallback function to be called if caller does not exist; if empty, an error is logged
+     * @param cbName name of function for that error
+     * @return auto wrapped function
+     */
+    template <typename Func>
+    auto invoke(Func &&fn, VoidFunc &&fallback, std::string cbName = "[Unspecified]") const
+    {
         const size_t addr = m_caller ? m_caller->m_address : 0;
         return [guard = std::weak_ptr<Guard>(m_caller),
                 addr,
                 callback = std::forward<Func>(fn),
                 onExpired = std::move(fallback),
-                name = cbName](auto &&...args) {
+                name = std::move(cbName)](auto &&...args) {
             if (guard.expired()) {
                 if (onExpired) {
                     onExpired();
@@ -106,7 +129,6 @@ public:
                 }
                 return;
             }
-
             callback(std::forward<decltype(args)>(args)...);
         };
     }
@@ -118,7 +140,7 @@ public:
      */
     const std::string address() const
     {
-        return m_caller ? m_caller->m_callerAddress : "[removed]";
+        return m_caller ? formatAddress(m_caller->m_address) : "[removed]";
     }
 
 private:

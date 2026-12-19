@@ -42,14 +42,14 @@ void EvStrategy<EvStrategyType::FullySync, TypeList<EvArgs...>, TypeList<CbArgs.
 
     if (!m_requestQueue.empty() || m_isPaused) {
         m_mutex.lock();
-        m_requestQueue.emplace_back(QueuedRequest {request, response, onEvent});
+        m_requestQueue.emplace_back(QueuedRequest {std::move(request), std::move(response), std::move(onEvent)});
         logInfo("queued request");
         m_mutex.unlock();
         return;
     }
 
     m_mutex.lock();
-    m_requestQueue.emplace_back(QueuedRequest {request, response, onEvent});
+    m_requestQueue.emplace_back(QueuedRequest {std::move(request), std::move(response), std::move(onEvent)});
     m_mutex.unlock();
     processNext();
 }
@@ -146,7 +146,7 @@ void EvStrategy<EvStrategyType::FullySync, TypeList<EvArgs...>, TypeList<CbArgs.
         //m_mutex.unlock();
 
         const bool result = response(values...);
-        logInfo(std::string("response validation result:") + (result ? "true" : "false"));
+        logInfo(result ? "response validation result:true" : "response validation result:false");
 
         if (result) {
             m_isWaitingForEvent = true;

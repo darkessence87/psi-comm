@@ -12,6 +12,7 @@ target_include_directories(${target_lib}
 psi_config_target(${target_lib})
 
 set(TEST_SRC
+    tests/Async_Tests.cpp
     tests/Attribute_Tests.cpp
     tests/CallHelper_Tests.cpp
     tests/CallStrategyTests.cpp
@@ -41,3 +42,5 @@ psi_make_examples("4_SafeCaller" "${EXAMPLE_SRC}" "${target_lib}")
 
 set(EXAMPLE_SRC examples/5_CallStrategy/EntryPoint.cpp)
 psi_make_examples("5_CallStrategy" "${EXAMPLE_SRC}" "${target_lib}")
+set(EXAMPLE_SRC examples/6_Benchmark/EntryPoint.cpp)
+psi_make_examples("6_Comm_Benchmark" "${EXAMPLE_SRC}" "${target_lib}")

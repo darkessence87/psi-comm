@@ -1,7 +1,6 @@
 #pragma once
 
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <stdint.h>
@@ -50,10 +49,60 @@ using RequestPtr = std::shared_ptr<Request<T>>;
 template <typename T>
 using Requests = std::vector<RequestPtr<T>>;
 
+namespace detail {
+
+/// @brief What the requests of one batch share: one allocation for the whole batch.
+template <typename ResponseType, typename MutexType>
+struct Batch {
+    Batch(size_t count, FinishCb<ResponseType> &&cb)
+        : responses(count)
+        , left(count)
+        , finishCb(std::move(cb))
+    {
+    }
+
+    /// @brief Stores the response of request @p index; with the last one, calls the final callback.
+    void onResponse(size_t index, const ResponseType &response)
+    {
+        std::vector<ResponseType> result;
+        {
+            std::lock_guard<MutexType> lock(mtx);
+            if (left == 0) {
+                return; // a request answered twice after the batch is finished
+            }
+            responses[index] = response;
+            if (--left != 0) {
+                return;
+            }
+            result = std::move(responses);
+        }
+        // Outside the lock: finishCb may start new work that reports back here.
+        finishCb(std::move(result));
+    }
+
+    MutexType mtx;
+    std::vector<ResponseType> responses; ///< in the order of the requests
+    size_t left;
+    FinishCb<ResponseType> finishCb;
+};
+
+/// @brief For runAll(): everything happens on the caller's terms, nothing to lock.
+struct NoMutex {
+    void lock()
+    {
+    }
+    void unlock()
+    {
+    }
+};
+
+} // namespace detail
+
 /**
  * @brief This function processes provided list of requests in a sequence.
  * Requests are functions with own callback.
- * Final callback will be called only after callbacks for all requestes are called.
+ * Final callback will be called only after callbacks for all requestes are called;
+ * it gets the responses in the order of the requests.
  * 
  * @tparam ResponseType type of response. In fact, type of value sent in callbacks
  * @param requests list of requests
@@ -67,40 +116,20 @@ void runAll(const Requests<ResponseType> &requests, FinishCb<ResponseType> finis
         return;
     }
 
-    using ResponsesMap = std::map<RequestId, ResponseType>;
+    auto batch = std::make_shared<detail::Batch<ResponseType, detail::NoMutex>>(requests.size(), std::move(finishCb));
 
-    auto requestsN = std::make_shared<uint64_t>(requests.size());
-    auto responses = std::make_shared<ResponsesMap>();
-
-    auto onResult = [requestsN, responses, finishCb](RequestId requestId, const ResponseType &response) {
-        auto itr = responses->find(requestId);
-        if (itr != responses->end()) {
-            itr->second = response;
-        }
-
-        --*requestsN;
-        if (*requestsN == 0) {
-            std::vector<ResponseType> result;
-            for (const auto &res : *responses.get()) {
-                result.emplace_back(res.second);
-            }
-
-            finishCb(result);
-        }
-    };
-
-    RequestId requestId = 0;
+    size_t index = 0;
     for (const auto &req : requests) {
-        ++requestId;
-        (*responses)[requestId];
-        req->fn([requestId, onResult](const ResponseType &response) { onResult(requestId, response); });
+        req->fn([batch, index](const ResponseType &response) { batch->onResponse(index, response); });
+        ++index;
     }
 }
 
 /**
  * @brief This function processes provided list of requests asynchronously.
  * Requests are functions with own callback.
- * Final callback will be called only after callbacks for all requestes are called.
+ * Final callback will be called only after callbacks for all requestes are called;
+ * it gets the responses in the order of the requests.
  * 
  * @tparam Strategy type of class implements asyncronous calls
  * @tparam ResponseType type of response. In fact, type of value sent in callbacks
@@ -116,46 +145,15 @@ void runAllAsync(Strategy &strat, const Requests<ResponseType> &requests, Finish
         return;
     }
 
-    using ResponsesMap = std::map<RequestId, ResponseType>;
+    // Every slot exists before the first request is dispatched: a response may arrive on another
+    // thread at once.
+    auto batch = std::make_shared<detail::Batch<ResponseType, std::mutex>>(requests.size(), std::move(finishCb));
 
-    auto requestsN = std::make_shared<uint64_t>(requests.size());
-    auto responses = std::make_shared<ResponsesMap>();
-    auto mtx = std::make_shared<std::mutex>();
-
-    // Create every slot before the first request is dispatched: a response may arrive on another
-    // thread at once, and inserting into the map while it is written there loses responses.
-    for (RequestId id = 1; id <= requests.size(); ++id) {
-        (*responses)[id];
-    }
-
-    auto onResult = [requestsN, responses, finishCb, mtx](RequestId requestId, const ResponseType &response) {
-        std::vector<ResponseType> result;
-        {
-            std::lock_guard<std::mutex> lock(*mtx);
-            auto itr = responses->find(requestId);
-            if (itr != responses->end()) {
-                itr->second = response;
-            }
-
-            if (--*requestsN != 0) {
-                return;
-            }
-
-            result.reserve(responses->size());
-            for (const auto &res : *responses) {
-                result.emplace_back(res.second);
-            }
-        }
-
-        // Outside the lock: finishCb may start new work that reports back here.
-        finishCb(std::move(result));
-    };
-
-    RequestId requestId = 0;
+    size_t index = 0;
     for (const auto &req : requests) {
-        ++requestId;
         strat.asyncCall(
-            [=]() { req->fn([requestId, onResult](const ResponseType &response) { onResult(requestId, response); }); });
+            [req, batch, index]() { req->fn([batch, index](const ResponseType &response) { batch->onResponse(index, response); }); });
+        ++index;
     }
 }
 
